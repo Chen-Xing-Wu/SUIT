@@ -2,7 +2,7 @@
 **Spatial-Spectral Union-Intersection Interaction Network for Hyperspectral**
 ![Architecture](architecture.png)
 
-the results and code will be released soon.
+the code will be released later.
 
 
 ## Contact
