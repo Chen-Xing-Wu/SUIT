@@ -1,0 +1,125 @@
+import os
+import torch
+import numpy as np
+from glob import glob
+import random
+from collections import OrderedDict
+from .base_video_dataset import BaseVideoDataset
+from ltr.data import jpeg4py_loader, hsi_loader
+from ltr.admin import env_settings
+
+class HOT23(BaseVideoDataset):
+    """ HSI dataset.
+    """
+    def __init__(self, root=None, image_loader=hsi_loader, modality=None, use_falsecolor=False, data_fraction=None):
+        """
+        args:
+            root - path to the lasot dataset.
+            image_loader (jpeg4py_loader) -  The function to read the images. jpeg4py (https://github.com/ajkxyz/jpeg4py)
+                                            is used by default.
+            modality - 'VIS' 'NIR' 'RedNIR'
+            use_falsecolor - whether to use false color image
+            data_fraction - Fraction of dataset to be used. The complete dataset is used by default
+        """
+        super().__init__('HOT23', root, image_loader)
+        self.HsiDataRootDir = root
+        self.cur_modalName = modality
+        self.use_falsecolor = use_falsecolor
+        self.sequence_list = sorted(os.listdir(self.HsiDataRootDir))
+        self.all_img_info_dic = self.getAllImageInfo()
+        if data_fraction is not None:
+            self.sequence_list = random.sample(self.sequence_list, int(len(self.sequence_list)*data_fraction))
+
+    def getAllImageInfo(self):
+        all_img_info_dic = {}
+        for videoname in self.sequence_list:
+            hsi_imgs = self.getImgs(os.path.join(self.HsiDataRootDir, videoname, 'img'), '.png')
+            gt_arr_hsi = self.getGTBox(os.path.join(self.HsiDataRootDir, videoname, 'groundtruth_rect.txt'))
+            all_img_info_dic[videoname] = {
+                "anno-hsi": gt_arr_hsi,
+                "hsi_images": hsi_imgs
+            }
+            if self.use_falsecolor: 
+                hsi_fc_imgs = self.getImgs(os.path.join(self.HsiDataRootDir.replace('HSI-'+self.cur_modalName, 'HSI-'+self.cur_modalName+'-FalseColor'), videoname, 'img'), '.jpg')
+                assert len(hsi_imgs) == len(gt_arr_hsi) and len(hsi_imgs) == len(hsi_fc_imgs), "Mismatch in HSI and false color images"
+                all_img_info_dic[videoname]["hsi_fc"] = hsi_fc_imgs
+        return all_img_info_dic
+    
+    def getImgs(self, videoname, suffix='.png'):
+        imgTmpLis = os.listdir(videoname)
+        imgLis = []
+        for imgTmp in imgTmpLis:
+            if imgTmp.find(suffix) != -1:
+                imgLis.append(imgTmp)
+        imgLis.sort()
+        return imgLis
+
+    def getGTBox(self, gt_filename):
+        f = open(gt_filename,'r')
+        gt_arr = []
+        gt_res = f.readlines()
+        for gt in gt_res:
+            gt = gt.strip()
+            kk = gt.split('\t')
+            x = list(map(int, kk))
+            gt_arr.append(x)
+        return np.array(gt_arr)
+
+    def get_name(self):
+        return 'hsi3d'
+
+    def get_num_sequences(self):
+        return len(self.sequence_list)
+
+    def _get_anno(self, seq_id):
+        bbox = self.all_img_info_dic[self.sequence_list[seq_id]]['anno-hsi']
+        return bbox
+
+    def get_sequence_info(self, seq_id):
+        bbox = self._get_anno(seq_id)
+        bbox = torch.Tensor(np.array(bbox))
+        valid = (bbox[:, 2] > 0) & (bbox[:, 3] > 0)
+        visible = valid.clone().byte()
+        return {'bbox': bbox, 'valid': valid, 'visible': visible}
+
+    def _get_frames(self, seq_id, frame_ids):
+        frame_list = []
+        for frame_id in frame_ids:
+            frame_base = f'{frame_id+1:04d}'
+            hsi_image_path = os.path.join(self.HsiDataRootDir, self.sequence_list[seq_id], 'img', f'{frame_base}.png')
+            if self.cur_modalName == 'NIR':
+                hsi_image = self.image_loader(hsi_image_path, cellSize=5)
+            elif self.cur_modalName == 'VIS':
+                hsi_image = self.image_loader(hsi_image_path, cellSize=4)
+            elif self.cur_modalName == 'RedNIR':
+                hsi_image = self.image_loader(hsi_image_path, cellSize=4)
+                hsi_image = hsi_image[:,:,:-1]
+            if self.use_falsecolor:    
+                image_path = os.path.join(self.HsiDataRootDir.replace('HSI-'+self.cur_modalName, 'HSI-'+self.cur_modalName+'-FalseColor'), self.sequence_list[seq_id], 'img', f'{frame_base}.jpg')
+                hsi_fc_image = self.image_loader(image_path, cellSize=-1)
+                frame = np.concatenate((hsi_fc_image, hsi_image), axis=2)
+            else:
+                frame = hsi_image
+
+            frame_list.append(frame)
+        return frame_list 
+
+
+    def get_frames(self, seq_id, frame_ids, anno=None):
+        frame_list = self._get_frames(seq_id, frame_ids)
+
+        if anno is None:
+            anno = self.get_sequence_info(seq_id)
+
+        anno_frames = {}
+        for key, value in anno.items():
+            anno_frames[key] = [value[f_id, ...].clone() for f_id in frame_ids]
+
+        object_meta = OrderedDict({'object_class_name': None,
+                                   'motion_class': None,
+                                   'major_class': None,
+                                   'root_class': None,
+                                   'motion_adverb': None})
+
+        return frame_list, anno_frames, object_meta
+
